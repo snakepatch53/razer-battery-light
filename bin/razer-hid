@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Helper for Razer mice: battery level and lighting control.
+
+USB (2.4 GHz dongle or cable): Razer 90-byte HID feature reports over hidraw,
+any Razer USB mouse (vendor 1532).  hidraw expects a leading report-number
+byte (0x00), hence the 91-byte buffers: 00 + 90-byte Razer report.
+
+Bluetooth: battery via BlueZ org.bluez.Battery1 (standard BLE Battery Service)
+or the vendor key as fallback; lighting via the Razer vendor GATT service
+over BlueZ D-Bus (write/notify characteristics).
+
+Commands:
+  razer-hid battery          print battery percentage (or "—" and exit 1)
+  razer-hid state            print JSON {"battery","light","effect","brightness","name","transport"}
+  razer-hid present          print 1 if a Razer mouse is present, else 0
+  razer-hid light off|on     apply lighting state (on = config effect/color/brightness)
+  razer-hid watch            keep running: re-apply desired lighting on mouse wake/reconnect
+"""
+import fcntl
+import glob
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+
+try:
+    import gi
+    gi.require_version('Gio', '2.0')
+    from gi.repository import Gio, GLib
+except Exception:  # pragma: no cover - Gio is used only for Bluetooth
+    Gio = None
+    GLib = None
+
+REPORT_LEN = 90
+BUF_LEN = 91  # report-number byte + 90-byte Razer report
+HIDIOCSFEATURE = lambda n: 0xC0000000 | (n << 16) | (0x48 << 8) | 0x06
+HIDIOCGFEATURE = lambda n: 0xC0000000 | (n << 16) | (0x48 << 8) | 0x07
+STATUS_SUCCESS = 0x02
+STATUS_BUSY = 0x01
+
+# Razer Bluetooth vendor GATT service / characteristics
+VENDOR_SVC = '52401523-f97c-7f90-0e7f-6c6f4e36db1c'
+VENDOR_WRITE = '52401524-f97c-7f90-0e7f-6c6f4e36db1c'
+VENDOR_NOTIFY = '52401525-f97c-7f90-0e7f-6c6f4e36db1c'
+
+# Transaction IDs derived from the OpenRazer 3.11 driver tables (pid -> tx).
+BATT_TX = {
+    0x001F: 0xFF, 0x0024: 0xFF, 0x0025: 0xFF, 0x0032: 0xFF, 0x003E: 0xFF, 0x003F: 0xFF,
+    0x0044: 0xFF, 0x0045: 0xFF, 0x0059: 0x3F, 0x005A: 0x3F, 0x0062: 0x1F, 0x006F: 0x1F,
+    0x0070: 0x1F, 0x0072: 0x3F, 0x0073: 0x3F, 0x0077: 0x1F, 0x007A: 0xFF, 0x007B: 0xFF,
+    0x007C: 0x3F, 0x007D: 0x3F, 0x0080: 0x1F, 0x0083: 0xFF, 0x0086: 0x1F, 0x0088: 0x1F,
+    0x008F: 0x1F, 0x0090: 0x1F, 0x0094: 0x1F, 0x0095: 0x1F, 0x009A: 0x1F, 0x009C: 0x1F,
+    0x009E: 0x1F, 0x009F: 0x1F, 0x00A5: 0x1F, 0x00A6: 0x1F, 0x00A7: 0x1F, 0x00A8: 0x1F,
+    0x00AA: 0x1F, 0x00AB: 0x1F, 0x00AF: 0x1F, 0x00B0: 0x1F, 0x00B3: 0x1F, 0x00B4: 0x1F,
+    0x00B6: 0x1F, 0x00B7: 0x1F, 0x00B8: 0x1F, 0x00B9: 0x1F, 0x00BE: 0x1F, 0x00BF: 0x1F,
+    0x00C0: 0x1F, 0x00C1: 0x1F, 0x00C2: 0x1F, 0x00C3: 0x1F, 0x00C4: 0x1F, 0x00C5: 0x1F,
+    0x00C7: 0x1F, 0x00C8: 0x1F, 0x00CB: 0x1F, 0x00CC: 0x1F, 0x00CD: 0x1F, 0x00D0: 0x1F,
+    0x00D1: 0x1F, 0x00D6: 0x1F, 0x00D7: 0x1F,
+}
+LED_TX = {
+    0x001F: 0xFF, 0x0024: 0xFF, 0x0025: 0xFF, 0x0032: 0xFF, 0x003E: 0xFF, 0x003F: 0xFF,
+    0x0043: 0xFF, 0x0046: 0xFF, 0x0048: 0xFF, 0x004C: 0xFF, 0x004F: 0xFF, 0x0050: 0x3F,
+    0x0053: 0xFF, 0x0054: 0xFF, 0x0059: 0x3F, 0x005A: 0x3F, 0x005B: 0xFF, 0x005C: 0x3F,
+    0x0060: 0x3F, 0x0064: 0x3F, 0x0065: 0x3F, 0x006A: 0x3F, 0x006B: 0x3F, 0x006C: 0x1F,
+    0x006E: 0x3F, 0x006F: 0x3F, 0x0070: 0x3F, 0x0071: 0x3F, 0x0072: 0x3F, 0x0073: 0x3F,
+    0x0078: 0x3F, 0x007A: 0x3F, 0x007B: 0x3F, 0x007C: 0x3F, 0x007D: 0x3F, 0x0084: 0x3F,
+    0x0085: 0x1F, 0x0086: 0x1F, 0x0088: 0x1F, 0x008A: 0x3F, 0x008C: 0x3F, 0x008D: 0x1F,
+    0x008F: 0x1F, 0x0090: 0x1F, 0x0091: 0x1F, 0x0096: 0x1F, 0x0098: 0x3F, 0x0099: 0x1F,
+    0x00A1: 0x1F, 0x00A3: 0x1F, 0x00A7: 0x1F, 0x00A8: 0x1F, 0x00AA: 0x1F, 0x00AB: 0x1F,
+    0x00AF: 0x1F, 0x00B0: 0x1F, 0x00B9: 0x1F, 0x00C7: 0x1F, 0x00C8: 0x1F, 0x00CB: 0x1F,
+    0x00CC: 0x1F, 0x00CD: 0x1F, 0x00D0: 0x1F, 0x00D1: 0x1F, 0x00D6: 0x1F, 0x00D7: 0x1F,
+}
+KNOWN_PIDS = set(BATT_TX) | set(LED_TX)
+
+DEFAULTS = {
+    "light": "off",
+    "enforce_on_wake": True,
+    "on_effect": "static",          # "static" | "spectrum"
+    "on_color": [255, 255, 255],
+    "on_brightness": 128,           # 1..255
+    "refresh_seconds": 300,         # 0 = manual only
+    "low_battery_threshold": 20,    # 0 = disabled
+    "show_percent": True,
+}
+
+
+def config_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "razer-hid", "config.json")
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(config_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for key in DEFAULTS:
+                if key in data:
+                    cfg[key] = data[key]
+    except (OSError, ValueError):
+        pass
+    cfg["light"] = "on" if cfg.get("light") == "on" else "off"
+    cfg["on_effect"] = "spectrum" if cfg.get("on_effect") == "spectrum" else "static"
+    try:
+        cfg["on_brightness"] = max(1, min(255, int(cfg.get("on_brightness", 128))))
+    except (TypeError, ValueError):
+        cfg["on_brightness"] = 128
+    try:
+        c = list(cfg.get("on_color", [255, 255, 255]))
+        if len(c) != 3:
+            raise ValueError
+        cfg["on_color"] = [max(0, min(255, int(v))) for v in c]
+    except (TypeError, ValueError):
+        cfg["on_color"] = [255, 255, 255]
+    try:
+        cfg["refresh_seconds"] = max(0, int(cfg.get("refresh_seconds", 300)))
+    except (TypeError, ValueError):
+        cfg["refresh_seconds"] = 300
+    try:
+        cfg["low_battery_threshold"] = max(0, min(100, int(cfg.get("low_battery_threshold", 20))))
+    except (TypeError, ValueError):
+        cfg["low_battery_threshold"] = 20
+    cfg["enforce_on_wake"] = bool(cfg.get("enforce_on_wake", True))
+    cfg["show_percent"] = bool(cfg.get("show_percent", True))
+    return cfg
+
+
+def log(msg):
+    try:
+        subprocess.run(["logger", "-t", "razer-hid", msg], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+class DeviceLock:
+    """Serialise HID/BLE command sequences between watcher, extension and shell."""
+
+    def __enter__(self):
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+        path = os.path.join(runtime, "razer-hid.lock")
+        self._fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(self._fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+        return False
+
+
+def clean_name(name):
+    name = (name or "").strip()
+    if name.startswith("Razer Razer "):
+        name = "Razer " + name[len("Razer Razer "):]
+    return name or "Razer"
+
+
+def read_sys(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+# --------------------------------------------------------------------------- USB
+
+def build(cmd_class, cmd_id, data_size, args, transaction=0x1F):
+    r = bytearray(REPORT_LEN)
+    r[1] = transaction
+    r[5] = data_size
+    r[6] = cmd_class
+    r[7] = cmd_id
+    for i, b in enumerate(args):
+        r[8 + i] = b
+    crc = 0
+    for i in range(2, 88):
+        crc ^= r[i]
+    r[88] = crc
+    return bytes(r)
+
+
+def _xfer_once(fd, req):
+    fcntl.ioctl(fd, HIDIOCSFEATURE(BUF_LEN), b"\x00" + req)
+    time.sleep(0.032)
+    buf = bytearray(BUF_LEN)
+    fcntl.ioctl(fd, HIDIOCGFEATURE(BUF_LEN), buf, True)
+    return bytes(buf[1:])
+
+
+def command_ex(fd, req, retries=2):
+    """Send one Razer command. Returns (reply_bytes_on_success_or_None, replied)."""
+    replied = False
+    for _ in range(retries):
+        try:
+            resp = _xfer_once(fd, req)
+        except OSError:
+            return None, False
+        if resp[6] != req[6] or resp[7] != req[7]:
+            continue
+        replied = True
+        if resp[0] == STATUS_BUSY:
+            time.sleep(0.02)
+            continue
+        return (resp if resp[0] == STATUS_SUCCESS else None), True
+    return None, replied
+
+
+def command(fd, req, retries=2):
+    return command_ex(fd, req, retries)[0]
+
+
+def usb_candidates():
+    """All hidraw nodes of USB Razer devices (vendor 1532), mouse interfaces first."""
+    out = []
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        uevent = read_sys(os.path.join(h, "device", "uevent"))
+        hid_id = ""
+        name = ""
+        for line in uevent.splitlines():
+            if line.startswith("HID_ID="):
+                hid_id = line[7:].strip()
+            elif line.startswith("HID_NAME="):
+                name = line[9:]
+        if not hid_id.startswith("0003:00001532:"):
+            continue
+        try:
+            pid = int(hid_id.split(":")[2], 16)
+        except (ValueError, IndexError):
+            pid = 0
+        proto = None
+        raw = read_sys(os.path.join(h, "device", "..", "bInterfaceProtocol")).strip()
+        if raw:
+            try:
+                proto = int(raw, 16)
+            except ValueError:
+                proto = None
+        out.append({"node": "/dev/" + os.path.basename(h), "pid": pid,
+                    "name": clean_name(name), "proto": proto})
+    out.sort(key=lambda d: (0 if d["proto"] == 2 else 1, d["node"]))
+    return out
+
+
+def read_battery_usb(fd, tx, retries=2):
+    if tx is None:
+        return None
+    r = command(fd, build(0x07, 0x80, 0x02, [], tx), retries)
+    if r is None:
+        return None
+    return round(r[9] * 100 / 255)
+
+
+def read_brightness(fd, tx, led, retries=2):
+    if tx is None:
+        return None
+    r = command(fd, build(0x0F, 0x84, 0x03, [0x01, led], tx), retries)
+    if r is None or r[8] != 0x01 or r[9] != led:
+        return None
+    return r[10]
+
+
+def read_effect(fd, tx, led, retries=2):
+    if tx is None:
+        return None
+    r = command(fd, build(0x0F, 0x82, 0x0C, [0x00, led] + [0] * 10, tx), retries)
+    if r is None or r[9] != led:
+        return None
+    return r[10]
+
+
+_PROBE_CACHE = {}
+
+
+def probe_usb(fd, node, pid):
+    """Detect supported features for this USB Razer device (cached per process)."""
+    key = (node, pid)
+    if key in _PROBE_CACHE:
+        return _PROBE_CACHE[key]
+
+    if pid in KNOWN_PIDS:
+        btx = BATT_TX.get(pid)
+        ltx = LED_TX.get(pid)
+    else:
+        # Unknown (newer) model: modern Razer mice use transaction id 0x1F
+        btx = ltx = 0x1F
+
+    battery = None
+    if btx is not None:
+        r, replied = command_ex(fd, build(0x07, 0x80, 0x02, [], btx), 1)
+        if r is not None:
+            battery = round(r[9] * 100 / 255)
+        elif not replied:
+            # nothing answered: device is mute (e.g. dongle with mouse off / in BT mode)
+            _PROBE_CACHE[key] = None
+            return None
+
+    leds = []
+    if ltx is not None:
+        for led in (0x01, 0x04, 0x0A, 0x00):
+            if read_brightness(fd, ltx, led, retries=1) is not None:
+                leds.append(led)
+
+    if battery is None and not leds:
+        info = None
+    else:
+        info = {"tx_batt": btx, "tx_led": ltx, "leds": leds, "battery": battery,
+                "pid": pid}
+    _PROBE_CACHE[key] = info
+    return info
+
+
+def usb_query_fd(fd, info):
+    battery = read_battery_usb(fd, info["tx_batt"])
+    if battery is None and info["tx_batt"] is not None:
+        time.sleep(0.05)
+        battery = read_battery_usb(fd, info["tx_batt"])
+    leds = info["leds"]
+    brightness = None
+    effect = None
+    if leds:
+        vals = []
+        for led in leds:
+            b = read_brightness(fd, info["tx_led"], led)
+            if b is None:
+                time.sleep(0.05)
+                b = read_brightness(fd, info["tx_led"], led)
+            if b is not None:
+                vals.append(b)
+        brightness = max(vals) if vals else None
+        effect = read_effect(fd, info["tx_led"], leds[0])
+        if effect is None and brightness is not None:
+            time.sleep(0.05)
+            effect = read_effect(fd, info["tx_led"], leds[0])
+    if battery is None and brightness is None:
+        return None
+    lit = None if brightness is None else brightness > 0
+    return {"battery": battery,
+            "light": ("on" if lit else "off") if lit is not None else None,
+            "effect": effect, "brightness": brightness}
+
+
+def usb_apply_fd(fd, info, desired, cfg):
+    tx_batt, tx = info["tx_batt"], info["tx_led"]
+    leds = info["leds"]
+    if not leds:
+        return False
+    command(fd, build(0x00, 0x04, 0x02, [0x03, 0x00], tx), 1)  # driver mode (best effort)
+
+    if desired == "off":
+        ok = True
+        for led in leds:
+            command(fd, build(0x0F, 0x02, 0x06, [0x01, led, 0x00, 0, 0, 0], tx), 1)
+            if command(fd, build(0x0F, 0x04, 0x03, [0x01, led, 0x00], tx)) is None:
+                ok = False
+        if not ok:
+            return False
+        return all(read_brightness(fd, tx, led) == 0 for led in leds)
+
+    bri = cfg["on_brightness"]
+    r, g, b = cfg["on_color"]
+    ok = True
+    for led in leds:
+        if cfg["on_effect"] == "spectrum":
+            fx = build(0x0F, 0x02, 0x06, [0x01, led, 0x03, 0x00, 0x00, 0x00], tx)
+        else:
+            fx = build(0x0F, 0x02, 0x09, [0x01, led, 0x01, 0x00, 0x00, 0x01, r, g, b], tx)
+        if command(fd, fx) is None:
+            ok = False
+        if command(fd, build(0x0F, 0x04, 0x03, [0x01, led, bri], tx)) is None:
+            ok = False
+    if not ok:
+        return False
+    return all(read_brightness(fd, tx, led) == bri for led in leds)
+
+
+def _usb_call(fn):
+    """Try each USB Razer hidraw node; return the first non-None result of fn(fd, info, cand)."""
+    for cand in usb_candidates():
+        try:
+            fd = os.open(cand["node"], os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            info = probe_usb(fd, cand["node"], cand["pid"])
+            if info is None:
+                continue
+            result = fn(fd, info, cand)
+            if result is not None:
+                return result
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return None
+
+
+def usb_state():
+    def fn(fd, info, cand):
+        st = usb_query_fd(fd, info)
+        if st is None:
+            return None
+        st.update({"transport": "usb", "name": cand["name"]})
+        return st
+    return _usb_call(fn)
+
+
+def usb_set_light(desired, cfg):
+    def fn(fd, info, cand):
+        return True if usb_apply_fd(fd, info, desired, cfg) else None
+    return _usb_call(fn) is True
+
+
+def usb_enforce(cfg):
+    def fn(fd, info, cand):
+        leds = info["leds"]
+        if not leds:
+            return None
+        vals = [read_brightness(fd, info["tx_led"], led) for led in leds]
+        if any(v is None for v in vals):
+            return None
+        max_bri = max(vals)
+        if cfg["light"] == "off":
+            if max_bri == 0:
+                return True
+            return True if usb_apply_fd(fd, info, "off", cfg) else None
+        want_bri = cfg["on_brightness"]
+        want_eff = 0x03 if cfg["on_effect"] == "spectrum" else 0x01
+        eff = read_effect(fd, info["tx_led"], leds[0])
+        if max_bri == want_bri and (eff is None or eff == want_eff):
+            return True
+        return True if usb_apply_fd(fd, info, "on", cfg) else None
+    return _usb_call(fn)
+
+
+# ---------------------------------------------------------------------- Bluetooth
+
+def bt_conn():
+    if Gio is None:
+        return None
+    try:
+        return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except Exception:
+        return None
+
+
+def bt_managed(conn):
+    try:
+        res = conn.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+                             "GetManagedObjects", None, None,
+                             Gio.DBusCallFlags.NONE, 3000, None)
+        return res.unpack()[0]
+    except Exception:
+        return None
+
+
+def bt_pid(dev_props):
+    modalias = str(dev_props.get("Modalias") or "")
+    idx = modalias.lower().find("p")
+    if idx >= 0 and len(modalias) >= idx + 5:
+        try:
+            return int(modalias[idx + 1:idx + 5], 16)
+        except ValueError:
+            pass
+    return None
+
+
+def bt_list_devices(conn):
+    objs = bt_managed(conn)
+    if not objs:
+        return []
+    battery = {}
+    for path, ifaces in objs.items():
+        b = ifaces.get("org.bluez.Battery1")
+        if b and "Percentage" in b:
+            try:
+                battery[path] = int(b["Percentage"])
+            except (TypeError, ValueError):
+                pass
+    out = []
+    for path, ifaces in objs.items():
+        d = ifaces.get("org.bluez.Device1")
+        if not d:
+            continue
+        name = d.get("Name") or d.get("Alias") or ""
+        uuids = [str(u).lower() for u in (d.get("UUIDs") or [])]
+        low = name.lower()
+        if VENDOR_SVC not in uuids and not any(k in low for k in (
+                "razer", "basilisk", "deathadder", "viper", "naga", "cobra",
+                "mamba", "orochi", "pro click", "pro-click")):
+            continue
+        batt = battery.get(path)
+        if batt is None:
+            for bp, val in battery.items():
+                if bp.startswith(path + "/"):
+                    batt = val
+                    break
+        out.append({"path": path, "address": str(d.get("Address", "")),
+                    "name": clean_name(name), "pid": bt_pid(d),
+                    "paired": bool(d.get("Paired", False)),
+                    "connected": bool(d.get("Connected", False)),
+                    "battery": batt})
+    out.sort(key=lambda d: (0 if d["connected"] else 1, 0 if d["paired"] else 1))
+    return out
+
+
+def bt_gatt_chars(conn, dev_path):
+    objs = bt_managed(conn)
+    if not objs:
+        return None, None
+    w = n = None
+    prefix = dev_path + "/"
+    for path, ifaces in objs.items():
+        if not path.startswith(prefix):
+            continue
+        c = ifaces.get("org.bluez.GattCharacteristic1")
+        if not c:
+            continue
+        uuid = str(c.get("UUID", "")).lower()
+        if uuid == VENDOR_WRITE:
+            w = path
+        elif uuid == VENDOR_NOTIFY:
+            n = path
+    return w, n
+
+
+def bt_connect(conn, dev_path, wait_s=3.0):
+    try:
+        conn.call_sync("org.bluez", dev_path, "org.bluez.Device1", "Connect", None,
+                       None, Gio.DBusCallFlags.NONE, 8000, None)
+    except Exception:
+        pass
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        w, n = bt_gatt_chars(conn, dev_path)
+        if w and n:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+class BleExchange:
+    """One Razer vendor GATT session: write characteristic + notify characteristic."""
+
+    def __init__(self, conn, write_path, notify_path):
+        self.conn = conn
+        self.write_path = write_path
+        self.notify_path = notify_path
+        self._req = 0x2F
+        self._header = None
+        self._payload = bytearray()
+        self._done = False
+        self._ok = False
+        self._result = b""
+        self._loop = GLib.MainLoop()
+        self._sub = conn.signal_subscribe(
+            "org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            notify_path, None, Gio.DBusSignalFlags.NONE, self._on_props)
+        conn.call_sync("org.bluez", notify_path, "org.bluez.GattCharacteristic1",
+                       "StartNotify", None, None, Gio.DBusCallFlags.NONE, 5000, None)
+
+    def _on_props(self, conn, sender, path, iface, signal_name, params):
+        if self._done:
+            return
+        try:
+            _iface, changed, _invalid = params.unpack()
+        except Exception:
+            return
+        if "Value" not in changed:
+            return
+        try:
+            frame = bytes(changed["Value"])
+        except Exception:
+            return
+        self._handle_frame(frame)
+
+    def _handle_frame(self, frame):
+        if self._done:
+            return
+        if self._header is None:
+            if len(frame) >= 8 and frame[0] == self._req and frame[7] in (0x02, 0x03, 0x05):
+                self._header = frame
+                plen = frame[1]
+                if frame[7] != 0x02 or plen == 0:
+                    self._finish(frame[7] == 0x02, b"")
+        else:
+            self._payload.extend(frame)
+            if len(self._payload) >= self._header[1]:
+                self._finish(True, bytes(self._payload[:self._header[1]]))
+
+    def _finish(self, ok, data):
+        if self._done:
+            return
+        self._done = True
+        self._ok = ok
+        self._result = data
+        try:
+            self._loop.quit()
+        except Exception:
+            pass
+
+    def _timeout(self):
+        self._finish(False, b"")
+        return GLib.SOURCE_REMOVE
+
+    def _write(self, data):
+        opts = {"type": GLib.Variant("s", "request")}
+        args = GLib.Variant("(aya{sv})", (data, opts))
+        self.conn.call_sync("org.bluez", self.write_path, "org.bluez.GattCharacteristic1",
+                            "WriteValue", args, None, Gio.DBusCallFlags.NONE, 5000, None)
+
+    def exchange(self, key, payload=b"", timeout_ms=2500):
+        self._req = 0x30 if self._req >= 0xFE else self._req + 1
+        self._header = None
+        self._payload = bytearray()
+        self._done = False
+        self._ok = False
+        self._result = b""
+        header = bytes([self._req, len(payload), 0, 0]) + bytes(key)
+        try:
+            self._write(header)
+            for i in range(0, len(payload), 20):
+                self._write(payload[i:i + 20])
+        except Exception:
+            return None
+        tid = GLib.timeout_add(timeout_ms, self._timeout)
+        if not self._done:
+            self._loop.run()
+        try:
+            GLib.source_remove(tid)
+        except Exception:
+            pass
+        return self._result if self._ok else None
+
+    def close(self):
+        try:
+            self.conn.signal_unsubscribe(self._sub)
+        except Exception:
+            pass
+        try:
+            self.conn.call_sync("org.bluez", self.notify_path,
+                                "org.bluez.GattCharacteristic1", "StopNotify", None,
+                                None, Gio.DBusCallFlags.NONE, 2000, None)
+        except Exception:
+            pass
+
+
+# Razer BLE lighting keys (legacy / Basilisk V3 X HyperSpeed Bluetooth path)
+BT_BR_WRITE = bytes([0x10, 0x05, 0x01, 0x00])
+BT_BR_READ = bytes([0x10, 0x85, 0x01, 0x01])
+BT_COLOR_WRITE = bytes([0x10, 0x04, 0x00, 0x00])
+BT_MODE_WRITE = bytes([0x10, 0x03, 0x00, 0x00])
+
+
+def bt_apply(ex, desired, cfg):
+    if desired == "off":
+        if ex.exchange(BT_BR_WRITE, bytes([0x00])) is None:
+            return False
+        data = ex.exchange(BT_BR_READ)
+        return data is not None and len(data) >= 1 and data[0] == 0x00
+    bri = cfg["on_brightness"]
+    r, g, b = cfg["on_color"]
+    if cfg["on_effect"] == "spectrum":
+        if ex.exchange(BT_MODE_WRITE, bytes([0x08, 0x00, 0x00, 0x00])) is None:
+            return False
+    else:
+        if ex.exchange(BT_COLOR_WRITE, bytes([0x04, 0x00, 0x00, 0x00, 0x00, r, g, b])) is None:
+            return False
+    if ex.exchange(BT_BR_WRITE, bytes([bri])) is None:
+        return False
+    data = ex.exchange(BT_BR_READ)
+    return data is not None and len(data) >= 1 and data[0] == bri
+
+
+def bt_state(conn, dev):
+    battery = dev.get("battery")
+    brightness = None
+    if dev["connected"]:
+        w, n = bt_gatt_chars(conn, dev["path"])
+        if w and n:
+            try:
+                ex = BleExchange(conn, w, n)
+                try:
+                    data = ex.exchange(BT_BR_READ)
+                    if data is not None and len(data) >= 1:
+                        brightness = data[0]
+                    if battery is None:
+                        raw = ex.exchange(bytes([0x05, 0x81, 0x00, 0x01]))
+                        if raw is not None and len(raw) >= 1:
+                            val = raw[0]
+                            if dev.get("pid") == 0x00BA:
+                                battery = round(val * 100 / 255)
+                            elif val <= 100:
+                                battery = val
+                            else:
+                                battery = round(val * 100 / 255)
+                finally:
+                    ex.close()
+            except Exception:
+                pass
+    lit = None if brightness is None else brightness > 0
+    if battery is None and lit is None:
+        return None
+    return {"battery": battery,
+            "light": ("on" if lit else "off") if lit is not None else None,
+            "effect": None, "brightness": brightness,
+            "transport": "bt", "name": dev["name"]}
+
+
+def bt_apply_device(conn, dev, desired, cfg, allow_connect=False):
+    if not dev["connected"]:
+        if not allow_connect or not dev["paired"]:
+            return False
+        bt_connect(conn, dev["path"])
+        devs = bt_list_devices(conn)
+        dev = next((d for d in devs if d["path"] == dev["path"]), None)
+        if dev is None or not dev["connected"]:
+            return False
+    w, n = bt_gatt_chars(conn, dev["path"])
+    if not (w and n):
+        if not allow_connect or not bt_connect(conn, dev["path"]):
+            return False
+        w, n = bt_gatt_chars(conn, dev["path"])
+        if not (w and n):
+            return False
+    try:
+        ex = BleExchange(conn, w, n)
+    except Exception:
+        return False
+    try:
+        return bool(bt_apply(ex, desired, cfg))
+    except Exception:
+        return False
+    finally:
+        ex.close()
+
+
+def bt_enforce(conn, dev, cfg):
+    w, n = bt_gatt_chars(conn, dev["path"])
+    if not (w and n):
+        return None
+    try:
+        ex = BleExchange(conn, w, n)
+    except Exception:
+        return None
+    try:
+        data = ex.exchange(BT_BR_READ)
+        if data is None or len(data) < 1:
+            return None
+        bri = data[0]
+        if cfg["light"] == "off":
+            if bri == 0:
+                return True
+            return True if bt_apply(ex, "off", cfg) else None
+        want = cfg["on_brightness"]
+        if bri == want:
+            return True
+        return True if bt_apply(ex, "on", cfg) else None
+    except Exception:
+        return None
+    finally:
+        ex.close()
+
+
+# ------------------------------------------------------------------ high level
+
+def connected_bt():
+    conn = bt_conn()
+    if conn is None:
+        return None, []
+    try:
+        devs = bt_list_devices(conn)
+    except Exception:
+        return conn, []
+    return conn, [d for d in devs if d["connected"]]
+
+
+def get_state():
+    with DeviceLock():
+        conn, bt_conn_devs = connected_bt()
+        if conn is not None and bt_conn_devs:
+            for dev in bt_conn_devs:
+                try:
+                    st = bt_state(conn, dev)
+                except Exception:
+                    st = None
+                if st is not None and (st.get("battery") is not None or st.get("light") is not None):
+                    return st
+        st = usb_state()
+        if st is not None and (st.get("battery") is not None or st.get("light") is not None):
+            return st
+        if conn is not None:
+            try:
+                devs = bt_list_devices(conn)
+            except Exception:
+                devs = []
+            for dev in devs:
+                try:
+                    st = bt_state(conn, dev)
+                except Exception:
+                    st = None
+                if st is not None and (st.get("battery") is not None or st.get("light") is not None):
+                    return st
+        return None
+
+
+def set_light(desired):
+    cfg = load_config()
+    with DeviceLock():
+        conn, bt_conn_devs = connected_bt()
+        if conn is not None and bt_conn_devs:
+            for dev in bt_conn_devs:
+                if bt_apply_device(conn, dev, desired, cfg, allow_connect=False):
+                    return True
+        if usb_set_light(desired, cfg):
+            return True
+        if conn is not None:
+            try:
+                devs = bt_list_devices(conn)
+            except Exception:
+                devs = []
+            for dev in devs:
+                if bt_apply_device(conn, dev, desired, cfg, allow_connect=True):
+                    return True
+        return False
+
+
+def enforce_desired():
+    cfg = load_config()
+    if not cfg["enforce_on_wake"]:
+        return None
+    with DeviceLock():
+        conn, bt_conn_devs = connected_bt()
+        if conn is not None and bt_conn_devs:
+            for dev in bt_conn_devs:
+                try:
+                    if bt_enforce(conn, dev, cfg) is not None:
+                        return "bt"
+                except Exception:
+                    continue
+        if usb_enforce(cfg) is not None:
+            return "usb"
+        return None
+
+
+def present():
+    for cand in usb_candidates():
+        if cand["proto"] == 2:
+            return True
+    conn = bt_conn()
+    if conn is not None:
+        try:
+            if any(d["connected"] for d in bt_list_devices(conn)):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+# ----------------------------------------------------------------------- watcher
+
+def event_paths():
+    """Razer input event nodes (USB and Bluetooth) by evdev device name."""
+    paths = []
+    for p in sorted(glob.glob("/dev/input/event*")):
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            buf = bytearray(256)
+            fcntl.ioctl(fd, 0x81004506, buf, True)  # EVIOCGNAME(256)
+            data = bytes(buf).split(b"\x00", 1)[0].decode("utf-8", "replace")
+        except OSError:
+            data = ""
+        finally:
+            os.close(fd)
+        if "razer" in data.lower():
+            paths.append(p)
+    return paths
+
+
+def watch():
+    ev_fds = {}
+    watch_stdin = not sys.stdin.isatty()
+    stdin_fd = sys.stdin.fileno() if watch_stdin else None
+    last_check = 0.0
+    last_transport = None
+    log("watcher started (uid=%d)" % os.getuid())
+    while True:
+        current = set(event_paths())
+        for fd, path in list(ev_fds.items()):
+            if path not in current:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                del ev_fds[fd]
+        opened = set(ev_fds.values())
+        for path in current - opened:
+            try:
+                ev_fds[os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)] = path
+            except OSError:
+                continue
+        if not ev_fds:
+            time.sleep(2)
+            continue
+        rlist = list(ev_fds)
+        if stdin_fd is not None:
+            rlist.append(stdin_fd)
+        try:
+            ready, _, _ = select.select(rlist, [], [], 60)
+        except InterruptedError:
+            continue
+        except OSError:
+            time.sleep(1)
+            continue
+        if stdin_fd is not None and stdin_fd in ready:
+            try:
+                data = os.read(stdin_fd, 64)
+            except OSError:
+                data = b""
+            if data == b"":
+                log("parent gone, watcher exiting")
+                return 0
+        got_input = False
+        for fd in ready:
+            if fd == stdin_fd:
+                continue
+            try:
+                if os.read(fd, 4096):
+                    got_input = True
+            except BlockingIOError:
+                pass
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                ev_fds.pop(fd, None)
+        if not got_input:
+            continue
+        now = time.monotonic()
+        interval = 30.0 if last_transport == "bt" else 2.0
+        if now - last_check < interval:
+            continue
+        last_check = now
+        try:
+            last_transport = enforce_desired()
+        except Exception as e:  # never die on unexpected errors
+            log("watch error: %r" % (e,))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd = args[0]
+    if cmd == "battery":
+        state = get_state()
+        if state is None or state.get("battery") is None:
+            print("—")
+            return 1
+        print("%d %%" % state["battery"])
+        return 0
+    if cmd == "state":
+        state = get_state() or {"battery": None, "light": None, "effect": None,
+                                "brightness": None, "name": None, "transport": None}
+        print(json.dumps(state))
+        return 0
+    if cmd == "present":
+        print("1" if present() else "0")
+        return 0
+    if cmd == "light" and len(args) >= 2 and args[1] in ("on", "off"):
+        if not set_light(args[1]):
+            print("no se pudo aplicar el estado de la luz", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "watch":
+        try:
+            return watch()
+        except KeyboardInterrupt:
+            return 0
+    print("uso: razer-hid {battery|state|present|light off|light on|watch}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

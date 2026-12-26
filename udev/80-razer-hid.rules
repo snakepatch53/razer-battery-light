@@ -1,0 +1,9 @@
+# Razer devices: let members of plugdev use the hidraw control nodes and read mouse
+# input events, so the GNOME Shell extension and razer-hid helper can query battery,
+# control the lighting and detect wake/reconnect without root.
+# USB Razer devices (vendor 1532)
+KERNEL=="hidraw*", ATTRS{idVendor}=="1532", MODE="0660", GROUP="plugdev"
+# Bluetooth Razer vendor devices (vendor 068e)
+KERNEL=="hidraw*", ATTRS{idVendor}=="068e", MODE="0660", GROUP="plugdev"
+# Input event nodes of Razer devices (USB and Bluetooth), matched by device name
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*Razer*", MODE="0660", GROUP="plugdev"

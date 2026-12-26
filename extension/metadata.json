@@ -1,0 +1,7 @@
+{
+  "uuid": "razer-battery@local",
+  "name": "Razer Battery & Light",
+  "description": "Battery level and wheel lighting control for Razer mice (USB dongle/cable and Bluetooth).",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 1
+}

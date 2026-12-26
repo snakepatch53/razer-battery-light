@@ -1,0 +1,32 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build release archives
+        run: |
+          chmod +x scripts/*.sh bin/razer-hid
+          ./scripts/build-release.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/razer-battery-light-"${GITHUB_REF_NAME#v}".tar.gz \
+            dist/razer-battery-light.tar.gz \
+            dist/razer-battery-light-"${GITHUB_REF_NAME#v}".zip \
+            --title "Razer Battery & Light $GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md

@@ -159,7 +159,9 @@ Expected `razer-hid state` example (USB):
 ## 4. Post-install behavior (for reporting to the user)
 
 - Top bar shows a compact indicator `[mouse icon][battery icon] 75%` immediately left of Quick
-  Settings. It hides automatically when no Razer mouse is present (checked every 5 s).
+  Settings. It always stays visible: when no Razer mouse/dongle is present (or Bluetooth is
+  disconnected) it shows a dimmed mouse + offline icon instead of the percentage (checked every
+  5 s) and the device-dependent menu actions are disabled until the mouse reconnects.
 - Clicking opens a menu: **BATERÍA** (value, last update, refresh icon button, automatic refresh
   submenu, low-battery warning submenu, show-percent switch) and **LUZ DE LA RUEDA** (light switch,
   effect on wake, color, brightness, keep-on-wake switch).

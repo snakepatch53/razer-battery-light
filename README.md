@@ -12,7 +12,7 @@ Extensión de GNOME Shell + helper para ver la **batería** y controlar la **luz
   - "Mantener al despertar": reaplica el estado elegido cuando el ratón despierta o se reconecta.
 - **USB (dongle 2,4 GHz o cable):** cualquier ratón Razer (VID `1532`), con detección automática de zonas de luz (rueda, logo, underglow).
 - **Bluetooth:** batería por el servicio estándar de BlueZ y luz por el servicio GATT de Razer (protocolo documentado para el Basilisk V3 X HyperSpeed).
-- Se oculta solo si no hay ningún ratón Razer presente.
+- El indicador siempre está visible: si no hay ratón/dongle (o Bluetooth desconectado) muestra `🖱 🚫` atenuado en lugar del porcentaje, y las opciones del menú que dependen del ratón quedan deshabilitadas hasta que vuelva a conectarse.
 - Sin demonios de systemd: todo vive dentro de la extensión y de un proceso hijo que muere con ella.
 
 ## Requisitos
@@ -58,7 +58,7 @@ Desinstalar: `sudo apt remove razer-battery-light` (la configuración `~/.config
 
 ## Uso
 
-- **Barra superior:** icono de ratón + batería (y `75%` si "Mostrar % en la barra" está activo). Al hacer clic se abre el menú.
+- **Barra superior:** icono de ratón + batería (y `75%` si "Mostrar % en la barra" está activo). Al hacer clic se abre el menú. Si el ratón/dongle se desconecta, el indicador permanece con `🖱 🚫` atenuado y se restaura solo (≤5 s) al reconectar.
 - **Menú → BATERÍA:** `🔋 75% · hace 2 min` con botón `↻` para actualizar; submenús de refresco automático y aviso de batería baja; interruptor para mostrar/ocultar el porcentaje.
 - **Menú → LUZ DE LA RUEDA:** interruptor de luz; "Efecto al encender" (Spectrum o Estática con color y brillo presets); "Mantener al despertar".
 - **CLI:**
@@ -97,7 +97,7 @@ Cierra sesión y vuelve a entrar después.
 
 ## Solución de problemas
 
-- **No aparece el indicador:** comprueba `gnome-extensions info razer-battery@local` (debe decir `Estado: ACTIVADO` / `State: ENABLED`), cierra sesión y vuelve a entrar. Errores en `journalctl --user -b -o cat | grep -i razer`.
+- **No aparece el indicador o sale `🖱 🚫` con el ratón conectado:** `razer-hid present` debe devolver `1` y `razer-hid state` un JSON con batería. Comprueba `gnome-extensions info razer-battery@local` (debe decir `Estado: ACTIVADO` / `State: ENABLED`) y reinicia la sesión si acabas de actualizar. Errores en `journalctl --user -b -o cat | grep -i razer`.
 - **No lee la batería:** `razer-hid state` debe devolver un JSON con `"battery"` numérico. Si devuelve `null`, prueba con el dongle en modo 2,4 GHz o empareja por Bluetooth en Configuración → Bluetooth.
 - **Bluetooth:** empareja primero el ratón desde GNOME; `razer-hid state` debe mostrar `"transport": "bt"`. Si hay dongle y Bluetooth conectados a la vez, se prefiere Bluetooth.
 - **La luz se enciende sola tras apagar/prender el ratón:** activa "Mantener al despertar" en el menú. La iluminación de los ratones Razer no se guarda en su memoria onboard; por eso hace falta reaplicarla.

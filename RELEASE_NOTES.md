@@ -1,31 +1,21 @@
-# Razer Battery & Light v1.1.0
+# Razer Battery & Light v1.2.0
 
 ## Novedades
 
-- **Paquete `.deb`** (`razer-battery-light_1.1.0_all.deb`) para Debian/Ubuntu:
-  - extensión del sistema en `/usr/share/gnome-shell/extensions/razer-battery@local/`,
-  - helper en `/usr/bin/razer-hid`,
-  - regla udev en `/usr/lib/udev/rules.d/80-razer-hid.rules`,
-  - `postinst` recarga udev e intenta activar la extensión para el usuario que instala; `postrm` la desactiva y recarga udev.
-  - Instalación: `sudo apt install ./razer-battery-light_1.1.0_all.deb` y cerrar sesión / volver a entrar.
-- La extensión ahora busca el helper en `/usr/bin/razer-hid` y, si no existe, en `/usr/local/bin/razer-hid`, para convivir con la instalación por script.
-- Empaquetado: `scripts/build-deb.sh` y `packaging/deb/` (`control.in`, `postinst`, `postrm`, `copyright`); `build-release.sh` y el workflow de release adjuntan también el `.deb`.
+- **Indicador siempre visible:** ya no desaparece al desconectar el dongle o el ratón.
+  - Sin ratón/dongle (o Bluetooth desconectado): `🖱 🚫` atenuado (`network-offline-symbolic`), sin porcentaje.
+  - En el menú, la fila superior muestra `Desconectado` y se **deshabilitan** las opciones que dependen del ratón: `Luz de la rueda`, `Efecto al encender`, `Color`, `Brillo` y el botón `↻`. Las preferencias globales (`Actualización automática`, `Aviso de batería baja`, `Mostrar % en la barra`, `Mantener al despertar`) siguen activas.
+  - Al reconectar (≤5 s) se restaura el porcentaje, se rehabilitan las opciones, se reaplica el estado de luz y se refresca la batería.
 - Documentación actualizada (README, `docs/DEVELOPMENT.md`, `docs/AI-INSTALL.md`).
+- Se mantiene el resto de v1.1.0: paquete `.deb` (extensión del sistema + `/usr/bin/razer-hid` + regla udev), instalador por script, soporte USB genérico Razer y Bluetooth (batería por BlueZ + luz por GATT legacy del V3 X HyperSpeed).
 
-## Incluye lo de v1.0.0
-
-- Extensión de GNOME Shell (`razer-battery@local`) con indicador compacto `🖱🔋 75%` junto a los ajustes rápidos y menú desplegable con secciones **BATERÍA** y **LUZ DE LA RUEDA**.
-- Helper `razer-hid` con soporte USB genérico para ratones Razer (VID `1532`, tabla de transaction IDs de 93 modelos de OpenRazer 3.11) y Bluetooth (batería por BlueZ `org.bluez.Battery1`, luz por GATT de Razer para el protocolo legacy del V3 X HyperSpeed).
-- Regla udev de permisos (sin módulos del kernel ni cambios de Secure Boot).
-- Instalador/desinstalador por script (`scripts/install.sh`, `scripts/uninstall.sh [--purge]`).
-
-## Instalación rápida
+## Instalación
 
 Con `.deb` (Debian/Ubuntu):
 
 ```bash
-curl -fsSLO https://github.com/snakepatch53/razer-battery-light/releases/download/v1.1.0/razer-battery-light_1.1.0_all.deb
-sudo apt install ./razer-battery-light_1.1.0_all.deb
+curl -fsSLO https://github.com/snakepatch53/razer-battery-light/releases/download/v1.2.0/razer-battery-light_1.2.0_all.deb
+sudo apt install ./razer-battery-light_1.2.0_all.deb
 ```
 
 Con el instalador por script:

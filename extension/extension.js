@@ -110,6 +110,8 @@ export default class RazerBatteryExtension extends Extension {
         this._watchProc = null;
         this._colorSub = null;
         this._brightSub = null;
+        this._refreshButton = null;
+        this._deviceItems = [];
         this._present = null;
         this._presenceSeq = 0;
 
@@ -188,6 +190,8 @@ export default class RazerBatteryExtension extends Extension {
         this._rowTime = null;
         this._colorSub = null;
         this._brightSub = null;
+        this._refreshButton = null;
+        this._deviceItems = [];
         this._syncFns = [];
         this._unloadStylesheet();
         this._config = null;
@@ -312,28 +316,44 @@ export default class RazerBatteryExtension extends Extension {
     }
 
     _applyPresence(present) {
-        const container = this._indicator ? this._indicator.container : null;
-        if (!container)
+        if (!this._indicator)
             return;
         if (present === this._present) {
-            if (!present && container.visible)
-                container.hide();
+            this._syncSensitivity();
             return;
         }
         this._present = present;
+        this._positionIndicator();
         if (present) {
-            container.show();
-            this._positionIndicator();
             this._ensureWatcher();
             this._applyLight();
             this._refresh();
         } else {
+            this._battery = null;
+            this._lastUpdate = null;
+            this._lowNotified = false;
+        }
+        this._updateBatteryUI();
+        this._syncSensitivity();
+    }
+
+    _syncSensitivity() {
+        if (!this._indicator)
+            return;
+        const connected = this._present !== false;
+        for (const item of this._deviceItems || []) {
+            if (item && typeof item.setSensitive === 'function')
+                item.setSensitive(connected);
+        }
+        if (this._refreshButton) {
             try {
-                this._indicator.menu.close();
+                if (connected)
+                    this._refreshButton.show();
+                else
+                    this._refreshButton.hide();
             } catch (e) {
                 // menu already gone
             }
-            container.hide();
         }
     }
 
@@ -377,6 +397,8 @@ export default class RazerBatteryExtension extends Extension {
             }),
         });
         refreshButton.connect('clicked', () => this._refresh());
+        this._refreshButton = refreshButton;
+        this._deviceItems = [];
         row.add_child(this._rowMouseIcon);
         row.add_child(this._rowIcon);
         row.add_child(this._rowValue);
@@ -407,17 +429,17 @@ export default class RazerBatteryExtension extends Extension {
 
         this._menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._addSectionLabel('LUZ DE LA RUEDA');
-        this._addSwitch('weather-clear-symbolic', 'Luz de la rueda',
+        this._deviceItems.push(this._addSwitch('weather-clear-symbolic', 'Luz de la rueda',
             () => this._config.light === 'on',
             state => {
                 this._config.light = state ? 'on' : 'off';
-            });
-        this._addSubmenu('emblem-favorite-symbolic', 'Efecto al encender',
+            }));
+        this._deviceItems.push(this._addSubmenu('emblem-favorite-symbolic', 'Efecto al encender',
             EFFECT_OPTIONS,
             () => this._config.on_effect,
             value => {
                 this._config.on_effect = value;
-            });
+            }));
         this._colorSub = this._addSubmenu('color-select-symbolic', 'Color',
             COLOR_OPTIONS,
             () => this._config.on_color,
@@ -425,6 +447,7 @@ export default class RazerBatteryExtension extends Extension {
                 this._config.on_color = value.slice();
                 this._config.on_effect = 'static';
             });
+        this._deviceItems.push(this._colorSub);
         this._brightSub = this._addSubmenu('display-brightness-symbolic', 'Brillo',
             BRIGHTNESS_OPTIONS,
             () => this._config.on_brightness,
@@ -432,6 +455,7 @@ export default class RazerBatteryExtension extends Extension {
                 this._config.on_brightness = value;
                 this._config.on_effect = 'static';
             });
+        this._deviceItems.push(this._brightSub);
         this._addSwitch('emblem-synchronizing-symbolic', 'Mantener al despertar',
             () => this._config.enforce_on_wake,
             state => {
@@ -439,6 +463,7 @@ export default class RazerBatteryExtension extends Extension {
             });
 
         this._syncMenu();
+        this._syncSensitivity();
     }
 
     _addSectionLabel(title) {
@@ -612,6 +637,10 @@ export default class RazerBatteryExtension extends Extension {
     }
 
     _updateFromState(state) {
+        if (state && typeof state.name === 'string' && state.name && this._present === false) {
+            this._present = true;
+            this._syncSensitivity();
+        }
         const fresh = state && typeof state.battery === 'number' ? state.battery : null;
         if (fresh != null) {
             this._battery = fresh;
@@ -629,6 +658,27 @@ export default class RazerBatteryExtension extends Extension {
     _updateBatteryUI() {
         if (!this._panelIcon)
             return;
+        if (this._present === false) {
+            const offIcon = 'network-offline-symbolic';
+            this._panelIcon.icon_name = offIcon;
+            if (this._rowIcon)
+                this._rowIcon.icon_name = offIcon;
+            if (this._rowValue) {
+                this._rowValue.text = 'Desconectado';
+                this._rowValue.remove_style_class_name('razer-battery-value');
+            }
+            this._panelLabel.hide();
+            this._mouseIcon.opacity = 110;
+            this._panelIcon.opacity = 110;
+            this._indicator.accessible_name = 'Ratón Razer desconectado';
+            if (this._rowTime)
+                this._rowTime.text = '';
+            return;
+        }
+        this._mouseIcon.opacity = 190;
+        this._panelIcon.opacity = 255;
+        if (this._rowValue && !this._rowValue.has_style_class_name('razer-battery-value'))
+            this._rowValue.add_style_class_name('razer-battery-value');
         const level = this._battery;
         const icon = iconForBattery(level);
         this._panelIcon.icon_name = icon;

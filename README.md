@@ -42,6 +42,20 @@ Después **cierra sesión y vuelve a entrar** (en Wayland es necesario para que 
 
 También puedes descargar el `.tar.gz`/`.zip` desde la página de [Releases](https://github.com/snakepatch53/razer-battery-light/releases), descomprimirlo y ejecutar `./scripts/install.sh`.
 
+## Instalación con paquete `.deb` (Debian/Ubuntu)
+
+Descarga `razer-battery-light_<version>_all.deb` del release e instálalo:
+
+```bash
+sudo apt install ./razer-battery-light_1.1.0_all.deb
+```
+
+El paquete instala la extensión en `/usr/share/gnome-shell/extensions/razer-battery@local/`, el helper en `/usr/bin/razer-hid` y la regla udev en `/usr/lib/udev/rules.d/80-razer-hid.rules`, recarga udev e intenta activar la extensión para tu usuario (a partir de `SUDO_USER`). Si no la activa (por ejemplo si se instala desde una interfaz gráfica), ejecuta `gnome-extensions enable razer-battery@local` o actívala en la app Extensiones. Después cierra sesión y vuelve a entrar.
+
+Dependencias del paquete: `python3` y `gnome-shell (>= 45)`; recomienda `python3-gi` y `bluez` para Bluetooth.
+
+Desinstalar: `sudo apt remove razer-battery-light` (la configuración `~/.config/razer-hid/` se conserva; bórrala a mano si quieres). No mezcles la instalación `.deb` con la del script en el mismo usuario (ambas usan el mismo UUID); si cambias de método, desinstala antes el otro.
+
 ## Uso
 
 - **Barra superior:** icono de ratón + batería (y `75%` si "Mostrar % en la barra" está activo). Al hacer clic se abre el menú.

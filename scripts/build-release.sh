@@ -53,3 +53,9 @@ fi
 
 echo "Built:"
 ls -l "$DIST"/razer-battery-light-"$VERSION".tar.gz "$DIST"/razer-battery-light.tar.gz "$DIST"/razer-battery-light-"$VERSION".zip
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+    "$SCRIPT_DIR/build-deb.sh" "$VERSION"
+else
+    echo "NOTE: dpkg-deb not found, skipping .deb package" >&2
+fi

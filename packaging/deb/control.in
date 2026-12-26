@@ -1,0 +1,13 @@
+Package: razer-battery-light
+Version: @VERSION@
+Section: gnome
+Priority: optional
+Architecture: all
+Maintainer: Harold Anderson Hernandez Zambrano <snakepatch53@gmail.com>
+Homepage: https://github.com/snakepatch53/razer-battery-light
+Depends: python3, gnome-shell (>= 45)
+Recommends: python3-gi, bluez
+Description: Razer mouse battery and wheel lighting in the GNOME top bar
+ GNOME Shell extension plus a small Python helper that reads the battery
+ level of Razer mice over USB (dongle or cable) or Bluetooth and controls
+ their wheel, logo and underglow lighting without kernel modules.

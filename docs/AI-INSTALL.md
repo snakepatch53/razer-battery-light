@@ -105,6 +105,24 @@ PY
 gnome-extensions enable "$UUID" 2>/dev/null || true
 ```
 
+### 2f. Alternative: Debian/Ubuntu package (`.deb`)
+
+Release assets also include `razer-battery-light_<version>_all.deb`. Install with:
+
+```bash
+sudo apt install ./razer-battery-light_<version>_all.deb
+```
+
+This installs the extension system-wide in `/usr/share/gnome-shell/extensions/razer-battery@local/`,
+the helper in `/usr/bin/razer-hid`, the udev rule in `/usr/lib/udev/rules.d/80-razer-hid.rules`, and
+docs/copyright in `/usr/share/doc/razer-battery-light/`. `postinst` reloads udev and tries to enable
+the extension for `SUDO_USER` (if a user session bus exists); otherwise tell the user to run
+`gnome-extensions enable razer-battery@local`. Verification is identical to section 3 (the extension
+resolves the helper in `/usr/bin` first). Do not mix the `.deb` and script installs for the same
+user: remove one first (`sudo apt remove razer-battery-light` or `./scripts/uninstall.sh`). The config
+file `~/.config/razer-hid/config.json` is not created by the package; defaults apply until the user
+changes a setting in the menu.
+
 ## 3. Verification
 
 Run these checks and compare:

@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -e
+
+if [ "$1" = "configure" ]; then
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules >/dev/null 2>&1 || true
+        for h in /sys/class/hidraw/hidraw*; do
+            [ -e "$h" ] || continue
+            u="$(cat "$h/device/uevent" 2>/dev/null || true)"
+            case "$u" in
+                *0003:00001532:*|*0003:0000068e:*) udevadm trigger --action=change "$h" >/dev/null 2>&1 || true ;;
+            esac
+        done
+        for e in /sys/class/input/event*; do
+            [ -e "$e" ] || continue
+            n="$(cat "$e/device/name" 2>/dev/null || true)"
+            case "$n" in
+                *Razer*|*razer*) udevadm trigger --action=change "$e" >/dev/null 2>&1 || true ;;
+            esac
+        done
+    fi
+
+    # Best effort: enable the extension for the desktop user that invoked apt/dpkg.
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+        if [ -n "$uid" ] && [ -S "/run/user/$uid/bus" ] && command -v runuser >/dev/null 2>&1; then
+            runuser -u "$SUDO_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                python3 - <<'PY' >/dev/null 2>&1 || true
+import ast, subprocess
+uuid = "razer-battery@local"
+out = subprocess.check_output(["gsettings", "get", "org.gnome.shell", "enabled-extensions"], text=True)
+lst = ast.literal_eval(out.strip())
+if uuid not in lst:
+    lst.append(uuid)
+    subprocess.check_call(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
+                           "[" + ", ".join("'%s'" % x for x in lst) + "]"])
+PY
+        fi
+    fi
+
+    cat <<'EOF'
+Razer Battery & Light installed.
+If the mouse + battery indicator does not appear after logging out and back in,
+enable it with:  gnome-extensions enable razer-battery@local
+(or in the Extensions app), then log out and back in (required on Wayland).
+EOF
+fi
+exit 0

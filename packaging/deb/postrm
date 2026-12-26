@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -e
+
+case "$1" in
+    remove|purge)
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+        fi
+        # Best effort: remove the extension from the invoking user's enabled list.
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+            uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+            if [ -n "$uid" ] && [ -S "/run/user/$uid/bus" ] && command -v runuser >/dev/null 2>&1; then
+                runuser -u "$SUDO_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                    python3 - <<'PY' >/dev/null 2>&1 || true
+import ast, subprocess
+uuid = "razer-battery@local"
+out = subprocess.check_output(["gsettings", "get", "org.gnome.shell", "enabled-extensions"], text=True)
+lst = [x for x in ast.literal_eval(out.strip()) if x != uuid]
+subprocess.check_call(["gsettings", "set", "org.gnome.shell", "enabled-extensions",
+                       "[" + ", ".join("'%s'" % x for x in lst) + "]"])
+PY
+            fi
+        fi
+        echo "Razer Battery & Light removed. Log out and back in to unload the extension."
+        ;;
+esac
+exit 0

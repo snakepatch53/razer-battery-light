@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Razer Battery & Light — top-bar battery readout and scroll-wheel light control
 // for Razer mice (USB dongle/cable or Bluetooth).
-// All HID work is done by /usr/local/bin/razer-hid; settings live in
+// All HID work is done by the razer-hid helper (/usr/bin or /usr/local/bin); settings live in
 // ~/.config/razer-hid/config.json.
 
 import Clutter from 'gi://Clutter';
@@ -14,7 +14,9 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-const HELPER = '/usr/local/bin/razer-hid';
+const HELPER_CANDIDATES = ['/usr/bin/razer-hid', '/usr/local/bin/razer-hid'];
+const HELPER = HELPER_CANDIDATES.find(path => GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE)) ||
+    '/usr/local/bin/razer-hid';
 const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'razer-hid']);
 const CONFIG_PATH = GLib.build_filenamev([CONFIG_DIR, 'config.json']);
 const PRESENCE_POLL_SECONDS = 5;

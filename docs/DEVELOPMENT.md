@@ -44,8 +44,11 @@ No hay servicios de systemd ni módulos del kernel. El único proceso persistent
 | `bin/razer-hid` | `/usr/local/bin/razer-hid` | `root:root 0755`, Python 3 solo stdlib (+ `gi` opcional para Bluetooth) |
 | `udev/80-razer-hid.rules` | `/etc/udev/rules.d/80-razer-hid.rules` | `root:root 0644` |
 | — | `~/.config/razer-hid/config.json` | Lo crea el instalador si no existe |
-| `scripts/install.sh`, `scripts/uninstall.sh` | — | Instalación/desinstalación idempotentes |
-| `scripts/build-release.sh` | — | Genera `dist/` |
+| `packaging/deb/*` | — | Plantillas del paquete `.deb`: `control.in`, `postinst`, `postrm`, `copyright` |
+| `scripts/install.sh`, `scripts/uninstall.sh` | — | Instalación/desinstalación idempotentes (método script) |
+| `scripts/build-release.sh`, `scripts/build-deb.sh` | — | Generan `dist/` (tarball, zip y `.deb`) |
+
+El paquete `.deb` usa rutas estándar de paquete: extensión en `/usr/share/gnome-shell/extensions/razer-battery@local/`, helper en `/usr/bin/razer-hid` y regla udev en `/usr/lib/udev/rules.d/80-razer-hid.rules`. La extensión busca el helper primero en `/usr/bin/razer-hid` y, si no existe, en `/usr/local/bin/razer-hid`, así que ambos métodos conviven (aunque no deben instalarse a la vez para el mismo usuario).
 
 ## 3. La extensión (`extension/extension.js`)
 
@@ -173,11 +176,12 @@ Requisitos: `python3`, `node` (solo para comprobar sintaxis del JS), `gjs` (prue
 
 ## 8. Publicación de releases
 
-- Versión en el tag git (`v1.0.0`). El flujo `.github/workflows/release.yml` se dispara al empujar un tag `v*`: construye los archivos con `scripts/build-release.sh` y crea el GitHub Release con:
+- Versión en el tag git (`v1.1.0`). El flujo `.github/workflows/release.yml` se dispara al empujar un tag `v*`: construye los archivos con `scripts/build-release.sh` (que a su vez llama a `scripts/build-deb.sh` si existe `dpkg-deb`) y crea el GitHub Release con:
   - `razer-battery-light-<version>.tar.gz`
   - `razer-battery-light.tar.gz` (copia con nombre estable para `releases/latest/download/…`)
   - `razer-battery-light-<version>.zip`
-- En local: `./scripts/build-release.sh 1.0.0` deja los artefactos en `dist/`.
+  - `razer-battery-light_<version>_all.deb` (extensión del sistema + `/usr/bin/razer-hid` + regla udev + scripts `postinst`/`postrm`)
+- En local: `./scripts/build-release.sh 1.1.0` deja los artefactos en `dist/`. El `.deb` se puede construir solo con `./scripts/build-deb.sh 1.1.0`; para inspeccionarlo: `dpkg-deb -I dist/razer-battery-light_1.1.0_all.deb` y `dpkg-deb -c …`.
 - Para una nueva versión: actualiza `RELEASE_NOTES.md`, haz commit, `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
 ## 9. Limitaciones conocidas / ideas

@@ -28,5 +28,6 @@ jobs:
             dist/razer-battery-light-"${GITHUB_REF_NAME#v}".tar.gz \
             dist/razer-battery-light.tar.gz \
             dist/razer-battery-light-"${GITHUB_REF_NAME#v}".zip \
+            dist/razer-battery-light_"${GITHUB_REF_NAME#v}"_all.deb \
             --title "Razer Battery & Light $GITHUB_REF_NAME" \
             --notes-file RELEASE_NOTES.md
